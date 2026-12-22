@@ -54,7 +54,7 @@ def _(mo):
         $$\mathbf{x}_{i+1} = \mathbf{x}_i + \mathbf{V}_{p,q_i}(\mathbf{x}_i).$$
 
         The field is **anti-symmetric**, $\mathbf{V}_{p,q}(\mathbf{x}) = -\mathbf{V}_{q,p}(\mathbf{x})$,
-        so it is **zero exactly when $q = p$** — that is the equilibrium. Concretely it is
+        so it is **zero whenever $q = p$** — that is the equilibrium. Concretely it is
         *attraction to data* minus *repulsion from your own samples* (a mean-shift):
 
         $$\mathbf{V}_{p,q}(\mathbf{x}) \;=\; \underbrace{\big(\bar{\mathbf y}^{+}(\mathbf x)-\mathbf x\big)}_{\text{toward data } p}
@@ -137,6 +137,14 @@ def _(np):
         w = np.exp(log_k)
         return w / w.sum(1, keepdims=True)
 
+    def _pairwise_dist(a, b):
+        """[N, M] Euclidean distances, one coordinate at a time (no [N, M, D] temporary)."""
+        d2 = 0.0
+        for k in range(a.shape[1]):
+            diff = a[:, k, None] - b[None, :, k]
+            d2 = d2 + diff * diff
+        return np.sqrt(d2)
+
     def drifting_field(x, y_pos, y_neg, tau, alpha=1.0, beta=1.0, mode="full",
                        kernel="Laplacian"):
         """
@@ -144,12 +152,14 @@ def _(np):
           - attraction V+ : kernel-weighted mean of data (positives)  minus x
           - repulsion  V- : kernel-weighted mean of own samples (negatives) minus x
           - alpha, beta let you *break* the anti-symmetry (paper's Table 1).
-          - kernel picks the family; "Laplacian" reproduces the paper exactly.
-        Faithful choice: negatives reuse the generated batch (y_neg = x), self included.
+          - kernel picks the family; "Laplacian" is the paper's Eq. 12.
+        As in Algorithm 1, negatives reuse the generated batch (y_neg = x). Simplified from
+        the paper's Algorithm 2, which also masks each sample's distance to itself and adds
+        a second softmax over the x axis.
         """
-        dp = np.linalg.norm(x[:, None, :] - y_pos[None, :, :], axis=2)   # [N, P]
+        dp = _pairwise_dist(x, y_pos)                                    # [N, P]
         Vp = _kernel_weights(dp, tau, kernel) @ y_pos - x                # attraction
-        dn = np.linalg.norm(x[:, None, :] - y_neg[None, :, :], axis=2)   # [N, Q]
+        dn = _pairwise_dist(x, y_neg)                                    # [N, Q]
         Vn = _kernel_weights(dn, tau, kernel) @ y_neg - x                # repulsion
         if mode == "attract":
             return alpha * Vp
@@ -157,13 +167,18 @@ def _(np):
             return -beta * Vn
         return alpha * Vp - beta * Vn                                    # full (Eq. 10)
 
-    def energy_distance(A, B):
-        """2 E|A-B| - E|A-A| - E|B-B|  (fast pairwise distances via the dot trick)."""
-        def pd(U, V):
-            d2 = (U ** 2).sum(1)[:, None] + (V ** 2).sum(1)[None, :] - 2 * U @ V.T
-            return np.sqrt(np.maximum(d2, 0)).mean()
-        return 2 * pd(A, B) - pd(A, A) - pd(B, B)
-    return KERNELS, drifting_field, energy_distance
+    def mean_pdist(U, V):
+        """E|U-V|  (fast pairwise distances via the dot trick)."""
+        d2 = (U ** 2).sum(1)[:, None] + (V ** 2).sum(1)[None, :] - 2 * U @ V.T
+        return np.sqrt(np.maximum(d2, 0)).mean()
+
+    def energy_distance(A, B, BB=None):
+        """2 E|A-B| - E|A-A| - E|B-B|.  Pass BB = mean_pdist(B, B) when B is fixed
+        across many calls, so the data-data term is not recomputed every time."""
+        if BB is None:
+            BB = mean_pdist(B, B)
+        return 2 * mean_pdist(A, B) - mean_pdist(A, A) - BB
+    return KERNELS, drifting_field, energy_distance, mean_pdist
 
 
 @app.cell
@@ -176,9 +191,9 @@ def _(KERNELS, drifting_field, mo, np):
     _Q = _r.standard_normal((150, 2)) - 2
     _rows = []
     for _k in KERNELS:
-        _anti = np.abs(drifting_field(_x, _P, _Q, tau=0.7, kernel=_k)
-                       + drifting_field(_x, _Q, _P, tau=0.7, kernel=_k)).max()
-        _ateq = np.abs(drifting_field(_x, _P, _P, tau=0.7, kernel=_k)).max()
+        _anti = np.linalg.norm(drifting_field(_x, _P, _Q, tau=0.7, kernel=_k)
+                               + drifting_field(_x, _Q, _P, tau=0.7, kernel=_k), axis=1).max()
+        _ateq = np.linalg.norm(drifting_field(_x, _P, _P, tau=0.7, kernel=_k), axis=1).max()
         _rows.append(f"| {_k} | {_anti:.2e} | {_ateq:.2e} |")
     mo.md(
         "**Anti-symmetry check** (numerical, not asserted): swap $p \\leftrightarrow q$ and the "
@@ -263,6 +278,7 @@ def _(
     energy_distance,
     kernel_ui,
     make_data,
+    mean_pdist,
     mode_ui,
     np,
     step_ui,
@@ -281,7 +297,8 @@ def _(
         tau_schedule = np.full(MAX_ITER + 1, tau_ui.value)
 
     frames = [_x.copy()]
-    ed_curve = [energy_distance(_x, data)]
+    _dd = mean_pdist(data, data)  # constant data-data term of the energy distance
+    ed_curve = [energy_distance(_x, data, _dd)]
     for _i in range(MAX_ITER):
         _y_pos = data[_rng.integers(0, len(data), 300)]
         _x = _x + step_ui.value * drifting_field(
@@ -289,7 +306,7 @@ def _(
             alpha_ui.value, beta_ui.value, mode_ui.value, kernel_ui.value,
         )
         frames.append(_x.copy())
-        ed_curve.append(energy_distance(_x, data))
+        ed_curve.append(energy_distance(_x, data, _dd))
     ed_curve = np.array(ed_curve)
     return data, ed_curve, frames, tau_schedule
 
@@ -350,11 +367,14 @@ def _(mo):
         r"""
         ### What the balance slider shows (paper's Table 1)
 
-        The paper proves the equilibrium **needs** anti-symmetry. Set $\alpha=\beta$: the cloud lands
-        on the data. Now nudge them apart — $\alpha>\beta$ (too much pull) over-concentrates toward the
-        center; $\alpha<\beta$ (too much push) over-spreads. In their ImageNet ablation, $1.5\times$
+        The paper's ablation shows what happens when anti-symmetry, and with it the equilibrium, is
+        broken. Set $\alpha=\beta$: the cloud lands on the data. Now nudge them apart —
+        $\alpha>\beta$ (too much pull) over-concentrates onto the mode centers; $\alpha<\beta$ (too much
+        push) over-spreads. In their ImageNet ablation, $1.5\times$
         attraction sent FID from $8.46 \to 41$, and attraction-only to $177$. You can watch the same
-        failure happen live here, and the energy-distance curve stops reaching zero.
+        failure happen live here: with too much pull the energy-distance curve stalls far above
+        zero, while a mild over-push shows up in the scatter (fatter clusters) before it shows in
+        the curve.
 
         With the core working, we can go beyond the paper. Three extensions follow: **kernel
         families** (which $k$ converges fastest, and which shrugs off a bad $\tau$?), **$\tau$
@@ -379,8 +399,8 @@ def _(mo):
         |---|---|---|
         | Laplacian | $e^{-\lVert r\rVert/\tau}$ | exponential |
         | Gaussian | $e^{-\lVert r\rVert^2/\tau}$ | lightest — dies fastest |
-        | Cauchy | $1/(1+\lVert r\rVert^2/\tau)$ | polynomial — heaviest |
-        | inv-multiquadric | $1/\sqrt{1+\lVert r\rVert^2/\tau}$ | polynomial |
+        | Cauchy | $1/(1+\lVert r\rVert^2/\tau)$ | polynomial, $\sim r^{-2}$ |
+        | inv-multiquadric | $1/\sqrt{1+\lVert r\rVert^2/\tau}$ | polynomial, $\sim r^{-1}$ — heaviest |
 
         The dropdown above already swaps the kernel inside the playground. Below, a controlled race:
         **same target, same seed, same step size** — only the kernel changes. Drag $\tau$ and watch
@@ -392,7 +412,7 @@ def _(mo):
 
 
 @app.cell
-def _(drifting_field, energy_distance, make_data, np):
+def _(drifting_field, energy_distance, make_data, mean_pdist, np):
     def drift_run(target, taus, kernel="Laplacian", field=None, iters=100,
                   n_pts=300, n_data=1000, n_pos=250, step=1.0, ed_every=5, seed=0):
         """Drift a fresh cloud into `target`; returns (checkpoint iters, ED curve, final cloud).
@@ -404,15 +424,16 @@ def _(drifting_field, energy_distance, make_data, np):
         data = make_data(target, n_data)
         x = 0.3 * rng.standard_normal((n_pts, 2))
         ev = data[:800]
+        ev_ev = mean_pdist(ev, ev)
         f = field or (lambda a, yp, yn, t: drifting_field(a, yp, yn, t, kernel=kernel))
         tau_arr = np.full(iters, float(taus)) if np.isscalar(taus) else np.asarray(taus)
-        its, eds = [0], [energy_distance(x, ev)]
+        its, eds = [0], [energy_distance(x, ev, ev_ev)]
         for i in range(1, iters + 1):
             y_pos = data[rng.integers(0, n_data, n_pos)]
             x = x + step * f(x, y_pos, x, tau_arr[i - 1])
             if i % ed_every == 0 or i == iters:
                 its.append(i)
-                eds.append(energy_distance(x, ev))
+                eds.append(energy_distance(x, ev, ev_ev))
         return np.array(its), np.array(eds), x
     return (drift_run,)
 
@@ -454,9 +475,9 @@ def _(kernel_curves, mo, target_ui, tau_ui):
         lowest (final ED ${_final[_rank[0]]:.4f}$) and **{_rank[-1]}** highest
         (${_final[_rank[-1]]:.4f}$). Now drag $\\tau$ across its range and re-read this sentence:
         the **polynomial-tailed kernels (Cauchy, inv-multiquadric) barely move** — their
-        long-range weights keep a useful signal at any bandwidth — while the **Gaussian is most
-        brittle** (its weights die off fastest with distance), and the paper's Laplacian sits in
-        between: fast *if* you find the right $\\tau$. Kernel choice is a **robustness knob**:
+        long-range weights keep a useful signal at any bandwidth — while the **Gaussian and
+        the paper's Laplacian are brittle**: their weights die off exponentially (or faster) with distance, so
+        both stall when $\\tau$ is too small, yet both do well *if* you find the right $\\tau$. Kernel choice is a **robustness knob**:
         heavy tails buy insensitivity to the one hyperparameter this method is most sensitive to.
         """
     )
@@ -537,7 +558,8 @@ def _(mo):
         $$\tilde{\mathbf V}_{p,q}(\mathbf x) = \mathbb{E}_{y^+\sim p}\!\left[k(\mathbf x,y^+)\,(y^+-\mathbf x)\right]
         - \mathbb{E}_{y^-\sim q}\!\left[k(\mathbf x,y^-)\,(y^--\mathbf x)\right],$$
 
-        which is (up to constants) the gradient of the **MMD witness function**. Swapping
+        which is (up to constants) the gradient of an **MMD witness function** — the one for the
+        companion kernel $(\lVert r\rVert+\tau)\,e^{-\lVert r\rVert/\tau}$. Swapping
         $p \leftrightarrow q$ still flips its sign, so $\tilde{\mathbf V}_{p,p} = 0$ — same
         equilibrium, different field:
         """
@@ -549,7 +571,7 @@ def _(mo):
 def _(drifting_field, mo, np):
     def mmd_field(x, y_pos, y_neg, tau):
         """A *different* anti-symmetric field: unnormalized kernel difference
-        (∝ the MMD witness gradient). No Z_p/Z_q normalizers — compare Eqs. 9-10."""
+        (∝ the MMD witness gradient of the companion kernel (r+tau)exp(-r/tau)). No Z_p/Z_q normalizers — compare Eqs. 9-10."""
         dp = np.linalg.norm(x[:, None, :] - y_pos[None, :, :], axis=2)
         Vp = (np.exp(-dp / tau)[:, :, None] * (y_pos[None, :, :] - x[:, None, :])).mean(1)
         dn = np.linalg.norm(x[:, None, :] - y_neg[None, :, :], axis=2)
@@ -560,9 +582,9 @@ def _(drifting_field, mo, np):
     _x = _r.standard_normal((40, 2))
     _P = _r.standard_normal((150, 2)) + 2
     _Q = _r.standard_normal((150, 2)) - 2
-    _anti = np.abs(mmd_field(_x, _P, _Q, 0.7) + mmd_field(_x, _Q, _P, 0.7)).max()
-    _ateq = np.abs(mmd_field(_x, _P, _P, 0.7)).max()
-    _diff = np.abs(mmd_field(_x, _P, _Q, 0.7) - drifting_field(_x, _P, _Q, 0.7)).max()
+    _anti = np.linalg.norm(mmd_field(_x, _P, _Q, 0.7) + mmd_field(_x, _Q, _P, 0.7), axis=1).max()
+    _ateq = np.linalg.norm(mmd_field(_x, _P, _P, 0.7), axis=1).max()
+    _diff = np.linalg.norm(mmd_field(_x, _P, _Q, 0.7) - drifting_field(_x, _P, _Q, 0.7), axis=1).max()
     mo.md(
         f"$\\max\\lVert\\tilde{{\\mathbf V}}_{{p,q}}+\\tilde{{\\mathbf V}}_{{q,p}}\\rVert = {_anti:.2e}$"
         f" and $\\max\\lVert\\tilde{{\\mathbf V}}_{{p,p}}\\rVert = {_ateq:.2e}$ — anti-symmetric and "
@@ -614,12 +636,12 @@ def _(mo):
     mo.md(
         r"""
         Both fields share the equilibrium and both reach it (final EDs above) — but they are *not*
-        the same dynamical system: the normalized field pulls with uniform strength everywhere (the
+        the same dynamical system: the normalized field pulls with near-uniform strength almost everywhere (the
         $Z$'s act as a per-point adaptive step size), while the MMD field's arrows fade with
         distance from the samples and need an $8\times$ larger step. **Anti-symmetry pins down
         where training ends, not how it gets there.** Nor does it guarantee the converse
         $\mathbf V=0 \Rightarrow q=p$ — the paper needs extra conditions for that (its
-        identifiability appendix, App. C). Equilibrium is a *design constraint* with many
+        identifiability appendix, App. D.1 in arXiv v3). Equilibrium is a *design constraint* with many
         solutions; the kernel race above was already evidence.
         """
     )
@@ -644,7 +666,7 @@ def _(mo):
         survives to inference. The network makes the problem *harder* than drifting points: a
         continuous map must tear one Gaussian blob into eight islands. Trained with a fixed
         $\tau$, it leaves visible bridges between the modes. So we recycle **extension 2** —
-        anneal $\tau$ over training — and the bridges melt away:
+        anneal $\tau$ over training — and the bridges mostly melt away:
         """
     )
     return
@@ -729,9 +751,9 @@ def _(
 def _(mo):
     mo.md(
         r"""
-        Eight separated clusters from a single forward pass. The $\tau$-anneal is doing real work
+        Eight clear clusters from a single forward pass, with only thin bridges left between them. The $\tau$-anneal is doing real work
         here: retrain with the schedule removed (set `_sc = 1.0` above) and the same budget lands
-        an order of magnitude worse (ED $\approx 0.05$), with the modes still bridged by a visible
+        an order of magnitude worse (ED $\approx 0.05$), with the modes still bridged by a dense
         ring — the network equivalent of the stalled fixed-$\tau$ curves in extension 2.
         """
     )
@@ -852,7 +874,7 @@ def _(mo):
 
         - Diffusion iterates **at inference**; Drifting Models push that iteration **into training**
           and generate in **one step** — the digit grid above is literally $f_\theta(\epsilon)$.
-        - An **anti-symmetric** drifting field is zero exactly when $q=p$ — that is what makes
+        - An **anti-symmetric** drifting field is zero whenever $q=p$ — that is what makes
           training converge to the data, and breaking it ($\alpha \ne \beta$, Table 1) breaks
           generation. But anti-symmetry fixes only the *destination*: many fields (four kernels,
           the MMD-witness field) share the equilibrium, and uniqueness needs the paper's extra
